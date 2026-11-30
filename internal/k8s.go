@@ -11,6 +11,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	rest "k8s.io/client-go/rest"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientauthv1beta1 "k8s.io/client-go/pkg/apis/clientauthentication/v1beta1"
 )
@@ -142,11 +143,19 @@ func ConvertHelpdeskK8sCreds(creds *duplocloud.HelpdeskK8sClusterConfig) *client
 // convention belongs to the legacy platform's shared-cluster-per-tenant model and has no
 // meaning here: a helpdesk-mode token is already scoped to exactly one cluster/scope by the
 // backend that minted it, so any reachable namespace is enough to confirm the token still works.
+//
+// A namespace-mode token (--namespace-id) only has RBAC in its own target namespace, which is
+// essentially never literally "default", so the probe below routinely comes back Forbidden for
+// that mode even though the token is perfectly live. A Kubernetes API server only returns 403
+// after authentication already succeeded — AuthN runs before AuthZ/RBAC — so Forbidden here is
+// itself proof the token is still valid; only a genuine authentication failure (401) or an
+// unreachable server means the cached credential is actually dead and needs re-minting.
 func PingHelpdeskK8sCreds(creds *clientauthv1beta1.ExecCredential) error {
 	config := &rest.Config{
 		Host: creds.Spec.Cluster.Server,
 		TLSClientConfig: rest.TLSClientConfig{
-			Insecure: true,
+			CAData:   creds.Spec.Cluster.CertificateAuthorityData,
+			Insecure: creds.Spec.Cluster.InsecureSkipTLSVerify,
 		},
 		BearerToken: creds.Status.Token,
 	}
@@ -157,5 +166,8 @@ func PingHelpdeskK8sCreds(creds *clientauthv1beta1.ExecCredential) error {
 	}
 
 	_, err = clientset.CoreV1().ServiceAccounts("default").List(context.TODO(), metav1.ListOptions{})
+	if apierrors.IsForbidden(err) {
+		return nil
+	}
 	return err
 }
