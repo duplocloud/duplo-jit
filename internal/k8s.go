@@ -122,7 +122,8 @@ func ConvertHelpdeskK8sCreds(creds *duplocloud.HelpdeskK8sClusterConfig) *client
 	if creds.TokenExpiresAtUtc != nil {
 		expiration = *creds.TokenExpiresAtUtc
 	} else {
-		expiration = time.Now().Add(5 * time.Minute)
+		// Past CacheGetHelpdeskK8sConfigOutput's five-minute refresh margin, so the cached credential gets reused.
+		expiration = time.Now().Add(10 * time.Minute)
 	}
 	status.ExpirationTimestamp = &metav1.Time{Time: expiration}
 

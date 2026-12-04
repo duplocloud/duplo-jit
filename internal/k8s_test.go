@@ -1,14 +1,31 @@
 package internal
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"testing"
+	"time"
 
+	"github.com/duplocloud/duplo-jit/duplocloud"
 	clientauthv1beta1 "k8s.io/client-go/pkg/apis/clientauthentication/v1beta1"
 )
+
+// CacheGetHelpdeskK8sConfigOutput drops a credential with five minutes or less left.
+func TestConvertHelpdeskK8sCreds_FallbackExpiryOutlivesCacheMargin(t *testing.T) {
+	creds := ConvertHelpdeskK8sCreds(&duplocloud.HelpdeskK8sClusterConfig{ApiServer: "https://example.invalid", Token: "fake-token"})
+
+	if left := time.Until(creds.Status.ExpirationTimestamp.Time); left <= 5*time.Minute {
+		t.Errorf("expected the fallback expiry to outlive the cache's five-minute margin, got %v left", left)
+	}
+}
 
 func helpdeskCredsFor(server string, caPEM []byte, insecureSkipTLSVerify bool) *clientauthv1beta1.ExecCredential {
 	return &clientauthv1beta1.ExecCredential{
@@ -29,6 +46,13 @@ func statusResponder(code int, reason string) http.HandlerFunc {
 		w.WriteHeader(code)
 		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"` + reason + `","code":` + strconv.Itoa(code) + `}`))
 	}
+}
+
+// A body the ping decodes cleanly, so TLS verification is the only thing left that can fail it.
+func serviceAccountListResponder(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"kind":"ServiceAccountList","apiVersion":"v1","items":[]}`))
 }
 
 // A namespace-mode token only has RBAC in its own target namespace (almost never literally
@@ -63,11 +87,7 @@ func TestPingHelpdeskK8sCreds_UnauthorizedIsTreatedAsDead(t *testing.T) {
 // data now, rather than always connecting with Insecure: true regardless of what the credential
 // carries — succeeds here because the CA matches the server actually presenting it.
 func TestPingHelpdeskK8sCreds_SucceedsWithMatchingClusterCAData(t *testing.T) {
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"kind":"ServiceAccountList","apiVersion":"v1","items":[]}`))
-	}))
+	ts := httptest.NewTLSServer(http.HandlerFunc(serviceAccountListResponder))
 	defer ts.Close()
 
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw})
@@ -82,15 +102,29 @@ func TestPingHelpdeskK8sCreds_SucceedsWithMatchingClusterCAData(t *testing.T) {
 // InsecureSkipTLSVerify is false — if this passed, the ping would still be silently skipping
 // verification exactly like the pre-fix Insecure: true did.
 func TestPingHelpdeskK8sCreds_RejectsMismatchedCAWhenNotInsecure(t *testing.T) {
-	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
+	target := httptest.NewTLSServer(http.HandlerFunc(serviceAccountListResponder))
 	defer target.Close()
 
-	unrelated := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	defer unrelated.Close()
+	// Every httptest TLS server presents the same built-in certificate, so the wrong CA has to be minted here.
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "unrelated-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	wrongCAPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: unrelated.Certificate().Raw})
+	wrongCAPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	creds := helpdeskCredsFor(target.URL, wrongCAPEM, false)
 
 	if err := PingHelpdeskK8sCreds(creds); err == nil {
