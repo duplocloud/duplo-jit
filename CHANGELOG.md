@@ -1,3 +1,14 @@
+## 2026-12-15
+
+### Added
+- `duplo-jit helpdesk-k8s`: a new subcommand that gets just-in-time Kubernetes credentials from the Duplo AI backend, for use as a kubeconfig exec plugin. It takes `--workspace-id` and exactly one of these targets (DUPLOAI-5684):
+  - `--cluster-id` for a whole cluster.
+  - `--scope-id`, with optional `--namespace`, for a scope.
+  - `--namespace-id` with `--env-id` and `--rg-id` for a namespace. Add `--read-only` to get the namespace's read-only ServiceAccount.
+- The subcommand signs in the same way as `k8s --interactive`. It uses `--token` if given, then `DUPLO_JIT_TOKEN`, then a token cached from an earlier login, and with `--interactive` it opens a browser login. A cached or browser token that gets a 401 is cleared and tried once more. A token given with `--token` or `DUPLO_JIT_TOKEN` fails on a 401 without a retry.
+- The subcommand name can be left out: an invocation that passes `--workspace-id` runs this subcommand.
+- Credentials are cached per target, so a kubectl call does not request new ones each time. Before a cached credential is reused, it is checked against the cluster using the credential's own CA. A 403 still counts as a valid token, because namespace tokens have no access outside their namespace. A credential that comes without an expiry time is cached for 10 minutes.
+
 ## 2026-11-12
 
 ### Changed
