@@ -22,34 +22,60 @@ type TokenResult struct {
 	err   error
 }
 
-func handlerToken(baseUrl string, localPort int, admin bool, res http.ResponseWriter, req *http.Request) (completed bool, tokenBytes []byte) {
+// otpCallbackPath is the route with facility for OTP, used by admin logins that require it
+// (SystemFeatures.IsOtpNeeded). The legacy "/" route carries only a raw token, no OTP support.
+const otpCallbackPath = "/v2/callbackWithOtp"
+
+// verifyTokenRedirectURL builds the browser-navigation handoff URL back to the portal's
+// verify-token page, mirroring the localAppName/localPort the page was originally opened with
+// (see getInteractiveUrl) so it re-renders the local-app confirmation screen for whichever app
+// actually initiated the request (duplo-jit, helpdesk-k8s, duplo-aws-credential-process, ...),
+// not a hardcoded one. `success=false` is the cancellation counterpart to the pre-existing
+// `success=true` used on a completed Authorize.
+func verifyTokenRedirectURL(baseUrl, cmd string, localPort int, admin, success bool) string {
+	adminFlag := ""
+	if admin {
+		adminFlag = "&isAdmin=true"
+	}
+	return fmt.Sprintf("%s/app/user/verify-token?localAppName=%s&localPort=%d%s&success=%t", baseUrl, cmd, localPort, adminFlag, success)
+}
+
+func handlerToken(baseUrl, cmd string, localPort int, admin bool, res http.ResponseWriter, req *http.Request) (completed bool, result TokenResult) {
 	// Only allow the specified Duplo to give us creds.
 	res.Header().Add("Access-Control-Allow-Origin", baseUrl)
 	res.Header().Add("Access-Control-Allow-Headers", "X-Requested-With, Accept, Content-Type")
 
-	// Check if this is a GET request carrying the token in the query string.
+	// Check if this is a GET request carrying the token (or a cancellation) in the query string.
 	if req.Method == "GET" {
+		// Explicit cancellation signal from the "Cancel" button (duplo-ui's cancelAccess(),
+		// isRedirectFlow branch) — mirrors the success redirect below via the same browser
+		// navigation handoff, instead of the cross-origin POST that flow used to fall back to.
+		// That POST targets a loopback port from a public page, silently blocked by Chrome's
+		// Private Network Access preflight (and before it, Safari — DUPLO-30492): duplo-jit never
+		// learned Cancel was clicked and waited out its full timeout, so the CLI retried and
+		// reopened the browser. See DUPLOAI-6247.
+		if req.URL.Query().Get("canceled") == "true" {
+			http.Redirect(res, req, verifyTokenRedirectURL(baseUrl, cmd, localPort, admin, false), http.StatusFound)
+			return true, TokenResult{err: errors.New("canceled")}
+		}
+
 		token := req.URL.Query().Get("t")
 		if token == "" {
-			// If the token is missing, return an error response.
+			// If the token is missing, return an error response. Also fail the waiting caller
+			// instead of silently completing with an empty (zero-error) token — a malformed
+			// request here previously resolved as if authentication had succeeded.
 			http.Error(res, "missing token", http.StatusBadRequest)
-			return true, nil
+			return true, TokenResult{err: errors.New("missing token")}
 		}
 		// URL-decode the token.
 		decodedToken, err := url.QueryUnescape(token)
 		if err != nil {
 			http.Error(res, "invalid token encoding", http.StatusBadRequest)
-			return true, nil
+			return true, TokenResult{err: fmt.Errorf("invalid token encoding: %w", err)}
 		}
-		// Build the redirect URL back to Duplo with success=true.
-		adminFlag := ""
-		if admin {
-			adminFlag = "&isAdmin=true"
-		}
-		redirectURL := fmt.Sprintf("%s/app/user/verify-token?localAppName=duplo-jit&localPort=%d%s&success=true", baseUrl, localPort, adminFlag)
-		// Issue an HTTP redirect.
-		http.Redirect(res, req, redirectURL, http.StatusFound)
-		return true, []byte(decodedToken)
+		// Issue an HTTP redirect back to Duplo with success=true.
+		http.Redirect(res, req, verifyTokenRedirectURL(baseUrl, cmd, localPort, admin, true), http.StatusFound)
+		return true, classifyTokenBytes(req.URL.Path, []byte(decodedToken))
 	}
 
 	// If it's a POST request, use legacy behavior.
@@ -57,6 +83,7 @@ func handlerToken(baseUrl string, localPort int, admin bool, res http.ResponseWr
 		defer func() { _ = req.Body.Close() }()
 		// Authorize by checking the Origin.
 		origin := req.Header.Get("Origin")
+		var tokenBytes []byte
 		var err error
 		if origin != baseUrl {
 			err = fmt.Errorf("unauthorized origin: %s", origin)
@@ -68,14 +95,21 @@ func handlerToken(baseUrl string, localPort int, admin bool, res http.ResponseWr
 		if err != nil {
 			res.WriteHeader(500)
 			status = "failed"
+			result = TokenResult{err: err}
+		} else {
+			// classifyTokenBytes already treats an empty body (the "Cancel" button's legacy,
+			// pre-redirect-flow POST callback) as a canceled error rather than a successful
+			// empty token — reuse it here instead of letting this route return a silently
+			// "successful" empty TokenResult the way it used to.
+			result = classifyTokenBytes(req.URL.Path, tokenBytes)
 		}
 		_, _ = fmt.Fprintf(res, "\"%s\"\n", status)
-		return completed, tokenBytes
+		return completed, result
 	}
 
 	// For any other method, return a 405 Method Not Allowed.
 	res.WriteHeader(http.StatusMethodNotAllowed)
-	return false, nil
+	return false, TokenResult{}
 }
 
 func TokenViaListener(baseUrl string, admin bool, cmd string, port int, timeout time.Duration) TokenResult {
@@ -122,26 +156,22 @@ func TokenViaListener(baseUrl string, admin bool, cmd string, port int, timeout 
 	go func() {
 		mux := http.NewServeMux()
 
-		// legacy API, with no facility for OTP
-		mux.HandleFunc("/", func(res http.ResponseWriter, req *http.Request) {
-			completed, tokenBytes := handlerToken(baseUrl, localPort, admin, res, req)
+		// handlerToken already classifies the result (success, canceled, or error) for both
+		// routes below — complete identically, whichever path the browser called back on.
+		complete := func(res http.ResponseWriter, req *http.Request) {
+			completed, result := handlerToken(baseUrl, cmd, localPort, admin, res, req)
 
 			// If we are done, send the result to the channel.
 			if completed {
-				done <- TokenResult{Token: string(tokenBytes)}
+				done <- result
 			}
-		})
+		}
+
+		// legacy API, with no facility for OTP
+		mux.HandleFunc("/", complete)
 
 		// API with facility for OTP
-		mux.HandleFunc("/v2/callbackWithOtp", func(res http.ResponseWriter, req *http.Request) {
-			completed, tokenBytes := handlerToken(baseUrl, localPort, admin, res, req)
-
-			// If we are done, send the result to the channel.
-			if completed {
-				rp := getTokenResult(tokenBytes)
-				done <- rp
-			}
-		})
+		mux.HandleFunc(otpCallbackPath, complete)
 
 		_ = http.Serve(listener, mux)
 	}()
@@ -168,6 +198,21 @@ func TokenViaListener(baseUrl string, admin bool, cmd string, port int, timeout 
 	}
 }
 
+// classifyTokenBytes parses tokenBytes according to the route it arrived on, regardless of
+// whether the request was a GET (query-string token) or POST (request body) — handlerToken
+// shares one listener across both HTTP methods for each route (see TokenViaListener's `complete`).
+// otpCallbackPath carries JSON {token, otp}; the legacy "/" route carries the raw token verbatim.
+// Both treat an empty payload as a cancellation, never a silently "successful" empty token.
+func classifyTokenBytes(path string, tokenBytes []byte) TokenResult {
+	if path == otpCallbackPath {
+		return getTokenResult(tokenBytes)
+	}
+	if len(tokenBytes) == 0 {
+		return TokenResult{err: errors.New("canceled")}
+	}
+	return TokenResult{Token: string(tokenBytes)}
+}
+
 func getTokenResult(tokenBytes []byte) TokenResult {
 	tokenResult := TokenResult{}
 	if len(tokenBytes) == 0 {
@@ -175,7 +220,7 @@ func getTokenResult(tokenBytes []byte) TokenResult {
 	} else {
 		err := json.Unmarshal(tokenBytes, &tokenResult)
 		if err != nil {
-			message := fmt.Sprintf("%s: cannot unmarshal response from JSON: %s", "/v2/callbackWithOtp", err.Error())
+			message := fmt.Sprintf("%s: cannot unmarshal response from JSON: %s", otpCallbackPath, err.Error())
 			tokenResult.err = errors.New(message)
 		}
 	}
