@@ -26,7 +26,7 @@ type TokenResult struct {
 // verify-token page, mirroring the localAppName/localPort the page was originally opened with so
 // it can re-render the local-app confirmation screen. `success=false` is the cancellation
 // counterpart to the pre-existing `success=true` used on a completed Authorize.
-func verifyTokenRedirectURL(baseUrl string, localPort int, admin bool, success bool) string {
+func verifyTokenRedirectURL(baseUrl string, localPort int, admin, success bool) string {
 	adminFlag := ""
 	if admin {
 		adminFlag = "&isAdmin=true"
