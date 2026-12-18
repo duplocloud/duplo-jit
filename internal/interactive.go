@@ -27,18 +27,20 @@ type TokenResult struct {
 const otpCallbackPath = "/v2/callbackWithOtp"
 
 // verifyTokenRedirectURL builds the browser-navigation handoff URL back to the portal's
-// verify-token page, mirroring the localAppName/localPort the page was originally opened with so
-// it can re-render the local-app confirmation screen. `success=false` is the cancellation
-// counterpart to the pre-existing `success=true` used on a completed Authorize.
-func verifyTokenRedirectURL(baseUrl string, localPort int, admin, success bool) string {
+// verify-token page, mirroring the localAppName/localPort the page was originally opened with
+// (see getInteractiveUrl) so it re-renders the local-app confirmation screen for whichever app
+// actually initiated the request (duplo-jit, helpdesk-k8s, duplo-aws-credential-process, ...),
+// not a hardcoded one. `success=false` is the cancellation counterpart to the pre-existing
+// `success=true` used on a completed Authorize.
+func verifyTokenRedirectURL(baseUrl, cmd string, localPort int, admin, success bool) string {
 	adminFlag := ""
 	if admin {
 		adminFlag = "&isAdmin=true"
 	}
-	return fmt.Sprintf("%s/app/user/verify-token?localAppName=duplo-jit&localPort=%d%s&success=%t", baseUrl, localPort, adminFlag, success)
+	return fmt.Sprintf("%s/app/user/verify-token?localAppName=%s&localPort=%d%s&success=%t", baseUrl, cmd, localPort, adminFlag, success)
 }
 
-func handlerToken(baseUrl string, localPort int, admin bool, res http.ResponseWriter, req *http.Request) (completed bool, result TokenResult) {
+func handlerToken(baseUrl, cmd string, localPort int, admin bool, res http.ResponseWriter, req *http.Request) (completed bool, result TokenResult) {
 	// Only allow the specified Duplo to give us creds.
 	res.Header().Add("Access-Control-Allow-Origin", baseUrl)
 	res.Header().Add("Access-Control-Allow-Headers", "X-Requested-With, Accept, Content-Type")
@@ -53,7 +55,7 @@ func handlerToken(baseUrl string, localPort int, admin bool, res http.ResponseWr
 		// learned Cancel was clicked and waited out its full timeout, so the CLI retried and
 		// reopened the browser. See DUPLOAI-6247.
 		if req.URL.Query().Get("canceled") == "true" {
-			http.Redirect(res, req, verifyTokenRedirectURL(baseUrl, localPort, admin, false), http.StatusFound)
+			http.Redirect(res, req, verifyTokenRedirectURL(baseUrl, cmd, localPort, admin, false), http.StatusFound)
 			return true, TokenResult{err: errors.New("canceled")}
 		}
 
@@ -72,7 +74,7 @@ func handlerToken(baseUrl string, localPort int, admin bool, res http.ResponseWr
 			return true, TokenResult{err: fmt.Errorf("invalid token encoding: %w", err)}
 		}
 		// Issue an HTTP redirect back to Duplo with success=true.
-		http.Redirect(res, req, verifyTokenRedirectURL(baseUrl, localPort, admin, true), http.StatusFound)
+		http.Redirect(res, req, verifyTokenRedirectURL(baseUrl, cmd, localPort, admin, true), http.StatusFound)
 		return true, classifyTokenBytes(req.URL.Path, []byte(decodedToken))
 	}
 
@@ -157,7 +159,7 @@ func TokenViaListener(baseUrl string, admin bool, cmd string, port int, timeout 
 		// handlerToken already classifies the result (success, canceled, or error) for both
 		// routes below — complete identically, whichever path the browser called back on.
 		complete := func(res http.ResponseWriter, req *http.Request) {
-			completed, result := handlerToken(baseUrl, localPort, admin, res, req)
+			completed, result := handlerToken(baseUrl, cmd, localPort, admin, res, req)
 
 			// If we are done, send the result to the channel.
 			if completed {
