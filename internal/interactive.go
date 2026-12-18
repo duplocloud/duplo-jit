@@ -22,6 +22,10 @@ type TokenResult struct {
 	err   error
 }
 
+// otpCallbackPath is the route with facility for OTP, used by admin logins that require it
+// (SystemFeatures.IsOtpNeeded). The legacy "/" route carries only a raw token, no OTP support.
+const otpCallbackPath = "/v2/callbackWithOtp"
+
 // verifyTokenRedirectURL builds the browser-navigation handoff URL back to the portal's
 // verify-token page, mirroring the localAppName/localPort the page was originally opened with so
 // it can re-render the local-app confirmation screen. `success=false` is the cancellation
@@ -69,7 +73,7 @@ func handlerToken(baseUrl string, localPort int, admin bool, res http.ResponseWr
 		}
 		// Issue an HTTP redirect back to Duplo with success=true.
 		http.Redirect(res, req, verifyTokenRedirectURL(baseUrl, localPort, admin, true), http.StatusFound)
-		return true, TokenResult{Token: decodedToken}
+		return true, classifyTokenBytes(req.URL.Path, []byte(decodedToken))
 	}
 
 	// If it's a POST request, use legacy behavior.
@@ -91,11 +95,11 @@ func handlerToken(baseUrl string, localPort int, admin bool, res http.ResponseWr
 			status = "failed"
 			result = TokenResult{err: err}
 		} else {
-			// getTokenResult already classifies an empty body (the "Cancel" button's legacy,
+			// classifyTokenBytes already treats an empty body (the "Cancel" button's legacy,
 			// pre-redirect-flow POST callback) as a canceled error rather than a successful
 			// empty token — reuse it here instead of letting this route return a silently
 			// "successful" empty TokenResult the way it used to.
-			result = getTokenResult(tokenBytes)
+			result = classifyTokenBytes(req.URL.Path, tokenBytes)
 		}
 		_, _ = fmt.Fprintf(res, "\"%s\"\n", status)
 		return completed, result
@@ -165,7 +169,7 @@ func TokenViaListener(baseUrl string, admin bool, cmd string, port int, timeout 
 		mux.HandleFunc("/", complete)
 
 		// API with facility for OTP
-		mux.HandleFunc("/v2/callbackWithOtp", complete)
+		mux.HandleFunc(otpCallbackPath, complete)
 
 		_ = http.Serve(listener, mux)
 	}()
@@ -192,6 +196,21 @@ func TokenViaListener(baseUrl string, admin bool, cmd string, port int, timeout 
 	}
 }
 
+// classifyTokenBytes parses tokenBytes according to the route it arrived on, regardless of
+// whether the request was a GET (query-string token) or POST (request body) — handlerToken
+// shares one listener across both HTTP methods for each route (see TokenViaListener's `complete`).
+// otpCallbackPath carries JSON {token, otp}; the legacy "/" route carries the raw token verbatim.
+// Both treat an empty payload as a cancellation, never a silently "successful" empty token.
+func classifyTokenBytes(path string, tokenBytes []byte) TokenResult {
+	if path == otpCallbackPath {
+		return getTokenResult(tokenBytes)
+	}
+	if len(tokenBytes) == 0 {
+		return TokenResult{err: errors.New("canceled")}
+	}
+	return TokenResult{Token: string(tokenBytes)}
+}
+
 func getTokenResult(tokenBytes []byte) TokenResult {
 	tokenResult := TokenResult{}
 	if len(tokenBytes) == 0 {
@@ -199,7 +218,7 @@ func getTokenResult(tokenBytes []byte) TokenResult {
 	} else {
 		err := json.Unmarshal(tokenBytes, &tokenResult)
 		if err != nil {
-			message := fmt.Sprintf("%s: cannot unmarshal response from JSON: %s", "/v2/callbackWithOtp", err.Error())
+			message := fmt.Sprintf("%s: cannot unmarshal response from JSON: %s", otpCallbackPath, err.Error())
 			tokenResult.err = errors.New(message)
 		}
 	}
