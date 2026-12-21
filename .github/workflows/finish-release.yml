@@ -29,7 +29,7 @@ jobs:
           git config --global user.email $git_email
       - name: Finish gitflow release
         id: finish-release
-        uses: duplocloud/ghactions-finish-gitflow-release@master
+        uses: duplocloud/ghactions-finish-gitflow-release@94b4f7f5d7e78fec88045771806701b7303f06f5 # v0.4.0
         with:
           github_token: ${{ secrets.RELEASE_BOT_GITHUB_TOKEN }}
 
